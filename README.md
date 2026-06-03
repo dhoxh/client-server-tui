@@ -1,32 +1,40 @@
-# mycord Client
+# mycord
 
-A minimal C client implementation for the mycord TCP chat service.
-This project demonstrates low-level networking, concurrency, signal handling, and protocol design on Linux and Unix systems.
+A small, self-contained TCP chat system: a C terminal client and a Python
+reference server that talk over a simple packed binary protocol. It
+demonstrates low-level networking, concurrency, signal handling, and protocol
+design on Linux and Unix systems.
+
+Everything you need to run it is in this repository — there is no external or
+classroom server required.
 
 ## Overview
 
-The client connects to a mycord server over TCP IPv4, logs in using the local system username, and allows users to send and receive real-time chat messages. It implements the full mycord message protocol, handles concurrent input and output using threads, and exits cleanly on errors, signals, or EOF.
+The client connects to the server over TCP IPv4, logs in using the local
+system username, and lets you send and receive real-time chat messages. It
+implements the full mycord message protocol, handles concurrent input and
+output using threads, and exits cleanly on errors, signals, or EOF.
+
+An optional text UI (`--tui`) pins the input to the bottom of the screen,
+keeps a scrollable message history, and shows a live **members sidebar** of
+everyone currently connected.
 
 ## Features
 
-- TCP IPv4 socket client
-- Packed binary message protocol
+- TCP IPv4 socket client and multi-threaded Python server
+- Packed binary message protocol (fixed 1064-byte frames)
 - Concurrent send and receive using pthreads
 - Graceful handling of SIGINT, SIGTERM, and EOF
+- Live connected-users list (members sidebar in the TUI, `!list` anywhere)
 - Username mention highlighting with optional quiet mode
-- Robust input validation to prevent server disconnects
-- Clean, formatted terminal output
+- Per-user colors, message history, and scrollback in the TUI
+- Robust input validation and rate limiting to keep the server healthy
 
 ## Files
 
-- client.c  
-  Main client implementation. This is the only file modified for the assignment.
-
-- server.py  
-  Reference Python server for local testing.
-
-- messages.log  
-  Server-generated message history used for testing.
+- `client.c` — the C terminal client.
+- `server.py` — the Python chat server.
+- `messages.log` — message history, created automatically by the server.
 
 ## Building
 
@@ -36,38 +44,65 @@ Compile the client with pthread support:
 gcc client.c -o client -pthread
 ```
 
-## Usage
+## Running
+
+### 1. Start the server
 
 ```bash
-./client [--port PORT] [--ip IP] [--domain DOMAIN] [--quiet]
+python3 server.py            # listens on 0.0.0.0:8080 by default
+python3 server.py --port 9000
 ```
 
-### Options
+Server options:
 
-- --help  
-  Display usage information and exit.
+- `--port PORT` — port to listen on (default: 8080)
+- `--host HOST` — address to bind to (default: 0.0.0.0)
+- `--log FILE`  — message history file (default: messages.log)
 
-- --port PORT  
-  Server port (default: 8080).
-
-- --ip IP  
-  IPv4 address to connect to (default: 127.0.0.1).
-
-- --domain DOMAIN  
-  Domain name to connect to. If specified, --ip must not be used.
-
-- --quiet  
-  Disable mention alerts and highlighting.
-
-## Examples
+### 2. Connect with the client
 
 ```bash
-./client --port 1738
-./client --domain example.com
-./client --domain mycord.devic.dev
+./client --port 8080            # plain line-based mode
+./client --port 8080 --tui      # full text UI with members sidebar
 ```
 
-## Message Protocol
+Client options:
+
+- `--help` — show usage information and exit.
+- `--port PORT` — server port (default: 8080).
+- `--ip IP` — IPv4 address to connect to (default: 127.0.0.1).
+- `--domain DOMAIN` — domain name to connect to (if set, `--ip` must not be).
+- `--quiet` — disable mention alerts and highlighting.
+- `--tui` — enable the text UI (input pinned to bottom, scroll with arrows,
+  members sidebar on the right).
+
+### Examples
+
+```bash
+./client --port 8080 --tui
+./client --ip 127.0.0.1 --port 9000
+./client --domain example.com --tui
+```
+
+## TUI controls
+
+- Type and press **Enter** to send.
+- **↑ / ↓** to scroll the message history.
+- **Ctrl+D** to quit.
+
+The top bar shows your username, the server address, and how many users are
+online. The right-hand **MEMBERS** panel updates automatically as people join
+and leave; your own name is tagged `(you)`.
+
+## Chat commands
+
+Send these as ordinary messages:
+
+- `!help` — list available commands.
+- `!list` — show how many users are connected and their names.
+- `!disconnect` — disconnect yourself from the server.
+
+## Message protocol
 
 All messages are fixed-size (1064 bytes) and sent as packed structures:
 
@@ -76,48 +111,45 @@ All messages are fixed-size (1064 bytes) and sent as packed structures:
 - 32 bytes: username
 - 1024 bytes: message body
 
-The client supports login, logout, sending messages, receiving chat messages, system notifications, and server disconnects.
+Message types:
 
-## Output Format
+| Type | Value | Direction       | Meaning                                  |
+|------|-------|-----------------|------------------------------------------|
+| LOGIN        | 0  | client → server | log in with a username              |
+| LOGOUT       | 1  | client → server | log out cleanly                     |
+| MESSAGE_SEND | 2  | client → server | send a chat message                 |
+| MESSAGE_RECV | 10 | server → client | a chat message to display           |
+| DISCONNECT   | 12 | server → client | the server is dropping the client   |
+| SYSTEM       | 13 | server → client | a system notice (joins, leaves, …)  |
+| USERLIST     | 14 | server → client | comma-separated list of online users |
+
+The server broadcasts a `USERLIST` message whenever someone joins or leaves;
+the client uses it to keep the members sidebar in sync.
+
+## Output format (non-TUI)
 
 User messages:
 ```
-[YYYY-MM-DD HH:MM:SS] username: message
+[HH:MM] username: message
 ```
 
-System messages are shown in gray:
+System messages:
 ```
 [SYSTEM] message
 ```
 
-Disconnect messages are shown in red:
+Disconnect messages:
 ```
 [DISCONNECT] reason
 ```
 
 Mentions of the current user are highlighted unless quiet mode is enabled.
 
-## Testing
-
-### Local Server
-
-```bash
-python3 server.py
-./client --port <server_port>
-```
-
-### Classroom Server
-
-```bash
-./client --domain mycord.devic.dev
-```
-
-Recommended tests include invalid input handling, concurrent clients, signal termination, and mention highlighting.
-
 ## Notes
 
-- Input is validated before being sent to the server.
-- The client avoids server disconnects caused by invalid user input.
+- Input is validated before being sent to the server, avoiding disconnects
+  caused by invalid user input.
+- The server rate-limits clients and times out idle connections.
 - All resources are cleaned up on exit.
-
-This project was completed as part of a systems programming assignment focused on networking, concurrency, and reliability.
+</content>
+</invoke>

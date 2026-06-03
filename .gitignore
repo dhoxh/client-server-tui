@@ -1,0 +1,9 @@
+# Build output
+client
+*.o
+
+# Server-generated message history
+messages.log
+
+# Scratch / logs
+*.out
