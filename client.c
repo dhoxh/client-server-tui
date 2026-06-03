@@ -23,7 +23,8 @@ typedef enum MessageType {
     MSG_MESSAGE_SEND = 2,
     MSG_MESSAGE_RECV = 10,
     MSG_DISCONNECT   = 12,
-    MSG_SYSTEM       = 13
+    MSG_SYSTEM       = 13,
+    MSG_USERLIST     = 14
 } message_type_t;
 
 typedef struct __attribute__((packed)) Message {
@@ -59,7 +60,6 @@ static const char *T_FG_DIM  = "\033[38;5;245m"; /* gray */
 static const char *T_FG_MUT  = "\033[38;5;240m"; /* darker gray */
 
 static const char *T_FG_CYAN = "\033[38;5;81m";
-static const char *T_FG_PURP = "\033[38;5;141m";
 static const char *T_FG_BLUE = "\033[38;5;75m";
 static const char *T_FG_RED  = "\033[38;5;203m";
 static const char *T_FG_YEL  = "\033[38;5;221m";
@@ -89,9 +89,9 @@ static void print_usage(FILE *out) {
         "\n"
         "examples:\n"
         "  ./client --help\n"
-        "  ./client --port 1738\n"
-        "  ./client --domain example.com\n"
-        "  ./client --domain mycord.devic.dev --tui\n"
+        "  ./client --port 8080 --tui\n"
+        "  ./client --ip 127.0.0.1 --port 8080\n"
+        "  ./client --domain example.com --tui\n"
     );
 }
 
@@ -183,6 +183,37 @@ static int history_count = 0;
 static volatile sig_atomic_t tui_needs_redraw = 0;
 static int scroll_offset = 0; /* 0 = bottom, >0 = scrolled up */
 
+/* ---------- Connected users (members sidebar) ---------- */
+#define USERS_MAX 256
+#define USERNAME_MAX 32
+
+static pthread_mutex_t users_lock = PTHREAD_MUTEX_INITIALIZER;
+static char users[USERS_MAX][USERNAME_MAX];
+static int users_count = 0;
+
+/* Parse a comma-separated username list (from MSG_USERLIST) into `users`. */
+static void users_update_from_csv(const char *csv) {
+    pthread_mutex_lock(&users_lock);
+    users_count = 0;
+
+    const char *p = csv ? csv : "";
+    while (*p && users_count < USERS_MAX) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (len > 0) {
+            if (len >= USERNAME_MAX) len = USERNAME_MAX - 1;
+            memcpy(users[users_count], p, len);
+            users[users_count][len] = '\0';
+            users_count++;
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
+
+    pthread_mutex_unlock(&users_lock);
+    tui_needs_redraw = 1;
+}
+
 static struct termios orig_termios;
 static bool raw_enabled = false;
 
@@ -273,20 +304,7 @@ static void disable_raw_mode(void) {
     raw_enabled = false;
 }
 
-/* ---------- ANSI-aware visible length + truncation ---------- */
-
-static int ansi_visible_len(const char *s) {
-    int vis = 0;
-    for (size_t i = 0; s && s[i]; i++) {
-        if (s[i] == '\033' && s[i + 1] == '[') {
-            i += 2;
-            while (s[i] && s[i] != 'm') i++;
-            continue;
-        }
-        vis++;
-    }
-    return vis;
-}
+/* ---------- ANSI-aware truncation ---------- */
 
 /* Copy s into out, truncating to max_vis visible chars, preserving ANSI codes.
    Adds "…" if truncated. Always ensures reset at end. */
@@ -417,12 +435,17 @@ static void build_chat_line(const char *time_buf, const char *sender,
 
 /* ========================== TUI render ========================== */
 
-static void tui_draw_top_bar(int cols) {
+#define SIDEBAR_W   22  /* width (in cells) of the members sidebar */
+#define SIDEBAR_MIN 64  /* only show the sidebar when the terminal is this wide */
+
+static const char *T_NOBOLD = "\033[22m"; /* turn bold off without a full reset */
+
+/* Full-width top bar. We never emit a full reset until the end so the bar
+   background color stretches across the whole row via the trailing clear. */
+static void tui_draw_top_bar(int cols, int online) {
     (void)cols;
     tui_move_cursor(1, 1);
     tui_write_str(T_BG_BAR);
-    tui_write_str(T_FG_TEXT);
-    tui_write_str(T_BOLD);
 
     char ipbuf[64];
     inet_ntop(AF_INET, &settings.server.sin_addr, ipbuf, sizeof(ipbuf));
@@ -430,48 +453,108 @@ static void tui_draw_top_bar(int cols) {
 
     char bar[512];
     snprintf(bar, sizeof(bar),
-             " mycord  %s#general%s   %suser:%s %s%s%s   %sserver:%s %s:%d   %s(↑/↓ scroll • Enter send • Ctrl+D exit)%s",
-             T_RESET, T_BG_BAR,
-             T_DIM, T_RESET, T_FG_CYAN, settings.username, T_BG_BAR,
-             T_DIM, T_RESET, ipbuf, port,
-             T_DIM, T_RESET);
+             " %s%smycord%s %s#general%s   %syou %s%s%s   %sserver %s%s:%d%s   %s%s%d online%s   %s%s↑/↓ scroll  Enter send  Ctrl+D quit",
+             T_BOLD, T_FG_CYAN, T_NOBOLD,            /* "mycord" */
+             T_FG_DIM, T_FG_TEXT,                    /* "#general" */
+             T_FG_MUT, T_FG_CYAN, settings.username, /* "you NAME" */
+             T_FG_TEXT,
+             T_FG_MUT, T_FG_TEXT, ipbuf, port,       /* "server ip:port" */
+             T_FG_TEXT,
+             T_FG_GRN, "", online,                   /* "N online" */
+             T_FG_TEXT,
+             T_FG_MUT, T_DIM);                       /* hints */
 
     tui_write_str(bar);
+    tui_write_str(T_CLR_EOL); /* fill the rest of the row with the bar bg */
     tui_write_str(T_RESET);
-    tui_write_str(T_CLR_EOL);
 }
 
-static void tui_draw_separator(int row) {
+/* Horizontal separator with an optional ┬ where the sidebar divider begins. */
+static void tui_draw_separator(int row, int cols, int divider_col) {
     tui_move_cursor(row, 1);
     tui_write_str(T_FG_MUT);
-    tui_write_str("────────────────────────────────────────────────────────────────────────────────");
+    for (int c = 1; c <= cols; c++) {
+        if (divider_col > 0 && c == divider_col) tui_write_str("┬");
+        else tui_write_str("─");
+    }
     tui_write_str(T_RESET);
-    tui_write_str(T_CLR_EOL);
 }
 
+/* Vertical divider between the chat area and the members sidebar. */
+static void tui_draw_divider(int top, int bottom, int col) {
+    for (int r = top; r <= bottom; r++) {
+        tui_move_cursor(r, col);
+        tui_write_str(T_FG_MUT);
+        tui_write_str("│");
+        tui_write_str(T_RESET);
+    }
+}
+
+/* Render the members sidebar to the right of the divider. */
+static void tui_draw_sidebar(int top, int bottom, int content_col, int avail) {
+    if (avail < 4) return;
+
+    pthread_mutex_lock(&users_lock);
+
+    tui_move_cursor(top, content_col);
+    char hdr[64];
+    snprintf(hdr, sizeof(hdr), "%s%sMEMBERS%s %s%d%s",
+             T_BOLD, T_FG_TEXT, T_NOBOLD, T_FG_MUT, users_count, T_RESET);
+    tui_write_str(hdr);
+
+    int row = top + 2;
+    for (int i = 0; i < users_count && row <= bottom; i++) {
+        tui_move_cursor(row, content_col);
+
+        bool me = (strcmp(users[i], settings.username) == 0);
+        const char *color = pick_name_color(users[i]);
+
+        /* truncate the name to fit, leaving room for "● " and a "(you)" tag */
+        char name[USERNAME_MAX];
+        int name_room = avail - 2 - (me ? 6 : 0);
+        if (name_room < 3) name_room = 3;
+        if (name_room > (int)sizeof(name) - 1) name_room = (int)sizeof(name) - 1;
+        snprintf(name, sizeof(name), "%.*s", name_room, users[i]);
+
+        char line[128];
+        snprintf(line, sizeof(line), "%s●%s %s%s%s%s%s",
+                 T_FG_GRN, T_RESET, color, name, T_RESET,
+                 me ? T_FG_MUT : "", me ? " (you)" : "");
+        tui_write_str(line);
+        tui_write_str(T_RESET);
+        row++;
+    }
+
+    pthread_mutex_unlock(&users_lock);
+}
+
+/* Full-width input bar pinned to the bottom row. */
 static void tui_draw_input_bar(int rows, const char *input_buf, int cols) {
     (void)cols;
     tui_move_cursor(rows, 1);
     tui_write_str(T_BG_INP);
-    tui_write_str(T_FG_TEXT);
 
     tui_write_str("  ");
     tui_write_str(T_FG_CYAN);
     tui_write_str("›");
-    tui_write_str(T_RESET);
-    tui_write_str(T_BG_INP);
-    tui_write_str(" ");
     tui_write_str(T_FG_TEXT);
+    tui_write_str(" ");
 
     tui_write_str(input_buf ? input_buf : "");
+    tui_write_str(T_CLR_EOL); /* fill the rest of the row with the input bg */
     tui_write_str(T_RESET);
-    tui_write_str(T_CLR_EOL);
 }
 
 /* message area starts at row 3 (after top bar + separator) */
 static void tui_render(const char *input_buf) {
     int rows, cols;
     get_term_size(&rows, &cols);
+
+    /* sidebar only when there's room for it */
+    bool show_sidebar = cols >= SIDEBAR_MIN;
+    int divider_col   = show_sidebar ? (cols - SIDEBAR_W) : 0;
+    int msg_width     = show_sidebar ? (divider_col - 2) : (cols - 1);
+    if (msg_width < 10) msg_width = 10;
 
     int header_rows = 2;         /* bar + separator */
     int input_rows  = 1;         /* input bar */
@@ -480,11 +563,15 @@ static void tui_render(const char *input_buf) {
     int msg_rows    = msg_bottom - msg_top + 1;
     if (msg_rows < 1) msg_rows = 1;
 
+    pthread_mutex_lock(&users_lock);
+    int online = users_count;
+    pthread_mutex_unlock(&users_lock);
+
     tui_hide_cursor();
     tui_clear_screen();
 
-    tui_draw_top_bar(cols);
-    tui_draw_separator(2);
+    tui_draw_top_bar(cols, online);
+    tui_draw_separator(2, cols, divider_col);
 
     pthread_mutex_lock(&history_lock);
 
@@ -504,21 +591,21 @@ static void tui_render(const char *input_buf) {
         const char *s = history[i];
         if (!s) s = "";
 
-        /* truncate to terminal width (visible), leaving a little padding */
-        int max_vis = cols - 1;
-        if (max_vis < 10) max_vis = 10;
-
         char tmp[LINE_MAX];
-        ansi_trunc(s, tmp, sizeof(tmp), max_vis);
+        ansi_trunc(s, tmp, sizeof(tmp), msg_width);
 
         tui_write_str(tmp);
-        tui_write_str(T_CLR_EOL);
 
         line_row++;
         if (line_row > msg_bottom) break;
     }
 
     pthread_mutex_unlock(&history_lock);
+
+    if (show_sidebar) {
+        tui_draw_divider(msg_top, msg_bottom, divider_col);
+        tui_draw_sidebar(msg_top, msg_bottom, divider_col + 2, SIDEBAR_W - 2);
+    }
 
     tui_draw_input_bar(rows, input_buf, cols);
 
@@ -748,9 +835,16 @@ static void handle_incoming_message(message_t *incoming) {
         }
     }
 
+    if (msg_type == MSG_USERLIST) {
+        /* Sidebar membership update. Only meaningful in TUI mode, but we
+           parse it regardless so the data is ready if the UI is shown. */
+        users_update_from_csv(incoming->message);
+    }
+
     if (msg_type != MSG_MESSAGE_RECV &&
         msg_type != MSG_SYSTEM &&
-        msg_type != MSG_DISCONNECT) {
+        msg_type != MSG_DISCONNECT &&
+        msg_type != MSG_USERLIST) {
         if (!settings.tui) {
             fprintf(stderr, "Error: unknown message type %u\n", (unsigned)msg_type);
         } else {

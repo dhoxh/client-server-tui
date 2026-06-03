@@ -72,6 +72,7 @@ class Message:
         MSG_MESSAGE_RECV = 10
         MSG_DISCONNECT   = 12
         MSG_SYSTEM       = 13
+        MSG_USERLIST     = 14
 
     USERNAME_LEN = 32
     MESSAGE_LEN = 1024
@@ -168,6 +169,25 @@ def broadcast_message(message_type: int, username: str, message: str):
                     print(f"[ERROR] broadcast_message send_all({message_type}, {username}, {message}, {ip}): {e}")
     except Exception as e:
         print(f"[ERROR] broadcast_message({message_type}, {username}, {message}): {e}")
+
+
+def broadcast_userlist():
+    """
+    Broadcast the current list of connected usernames to every client.
+    The body is a comma-separated list that the client renders in its
+    "members" sidebar. Sent whenever someone joins or leaves.
+    """
+    with clients_lock:
+        usernames = [u for _, u, _ in clients]
+        targets = list(clients)
+    payload = ",".join(usernames)
+    message = Message(Message.MessageType.MSG_USERLIST.value, "SYSTEM", payload)
+    packed = message.pack_message()
+    for sock, u, ip in targets:
+        try:
+            send_all(sock, packed)
+        except Exception as e:
+            print(f"[ERROR] broadcast_userlist send_all({u}, {ip}): {e}")
 
 
 def client_thread(sock, addr):
@@ -271,6 +291,9 @@ def client_thread(sock, addr):
         except Exception as e:
             print(f"[ERROR] Failed to send welcome message to {username}({ip}): {e}")
 
+        # Push the updated member list to everyone (including the new user)
+        broadcast_userlist()
+
         # Set 30 minute timeout for message receiving
         TIMEOUT_SECONDS = 15 * 60  # 15 minutes
         sock.settimeout(TIMEOUT_SECONDS)
@@ -373,6 +396,7 @@ def client_thread(sock, addr):
             print(f"[ERROR] client_thread finally {e}")
         if username:
             broadcast_message(Message.MessageType.MSG_SYSTEM.value, "SYSTEM", f"{username} has disconnected")
+            broadcast_userlist()
 
 
 def signal_handler(signum, frame):
@@ -391,40 +415,37 @@ def signal_handler(signum, frame):
             print(f"[ERROR] Error closing server socket in signal handler: {e}")
 
 
+def parse_args():
+    import argparse
+    parser = argparse.ArgumentParser(description="mycord chat server")
+    parser.add_argument("--port", type=int, default=8080,
+                        help="port to listen on (default: 8080)")
+    parser.add_argument("--host", default="0.0.0.0",
+                        help="address to bind to (default: 0.0.0.0)")
+    parser.add_argument("--log", default=LOG_FILE,
+                        help=f"message history file (default: {LOG_FILE})")
+    return parser.parse_args()
+
+
 def main():
-    import sys
-    global running, server_socket
+    global running, server_socket, LOG_FILE
+
+    args = parse_args()
+    LOG_FILE = args.log
+    port = args.port
 
     # Register signal handlers for graceful shutdown
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
-    # give the students a random port that is based on their username to avoid possible conflicts
-    # they can specify with argv[1] an alternative port number if they want to
-    port = hash(os.environ["USER"]) % (65535 - 2000) + 2000
-    if len(sys.argv) >= 2:
-        port = int(sys.argv[1])
-
     print("[INFO] Loading history")
+    amount = 0
     try:
         if not os.path.exists(LOG_FILE):
-            print("[INFO] Creating new log file")
-            amount = 30
-            with open(LOG_FILE, "w"):
-                random_usernames = ["abc123", "def456", "ghi789"]
-                current_username = os.environ["USER"]
-                for i in range(1, amount + 1):
-                    append_log(
-                        LogEntry(
-                            "0.0.0.0", 
-                            Message.MessageType.MSG_MESSAGE_SEND.value, 
-                            random_usernames[i % len(random_usernames)], 
-                            f"This is an old message {i}" + (f" with @{current_username} metion" if i % 28 == 0 else "")
-                        )
-                    )
+            print("[INFO] Creating new (empty) log file")
+            open(LOG_FILE, "w").close()
         else:
             # Try to load existing log file
-            amount = 0
             with open(LOG_FILE, "r") as f:
                 for line in f.readlines():
                     line = line.strip()
@@ -443,10 +464,10 @@ def main():
     # start the server
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("0.0.0.0", port))
+    srv.bind((args.host, port))
     srv.listen(300)
     server_socket = srv  # Store in global for signal handlers
-    print(f"[INFO] mycord server listening on 0.0.0.0:{port}")
+    print(f"[INFO] mycord server listening on {args.host}:{port}")
 
     try:
         while running:
